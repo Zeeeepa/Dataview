@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GitHub Project Catalog</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        theme: {
+          extend: {
+            colors: {
+              'primary': '#0D1117',
+              'secondary': '#161B22',
+              'tertiary': '#21262D',
+              'accent': '#34D399',
+              'text-primary': '#C9D1D9',
+              'text-secondary': '#8B949E',
+              'border-color': '#30363D',
+              'danger': '#F85149',
+              'success': '#34D399',
+            },
+          }
+        }
+      }
+    </script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script type="importmap">
+{
+  "imports": {
+    "react-dom/": "https://esm.sh/react-dom@^19.1.1/",
+    "@google/genai": "https://esm.sh/@google/genai@^1.12.0",
+    "react/": "https://esm.sh/react@^19.1.1/",
+    "react": "https://esm.sh/react@^19.1.1",
+    "@supabase/supabase-js": "https://esm.sh/@supabase/supabase-js@^2.45.0",
+    "uuid": "https://aistudiocdn.com/uuid@^13.0.0",
+    "marked": "https://esm.sh/marked@^12.0.2",
+    "web-tree-sitter": "https://esm.sh/web-tree-sitter@0.20.8",
+    "mermaid": "https://esm.sh/mermaid@^11.12.2",
+    "framer-motion": "https://esm.sh/framer-motion@^12.23.26",
+    "fuse.js": "https://esm.sh/fuse.js@^7.1.0",
+    "@tsparticles/react": "https://esm.sh/@tsparticles/react@^3.0.0",
+    "@tsparticles/slim": "https://esm.sh/@tsparticles/slim@^3.9.1",
+    "lucide-react": "https://esm.sh/lucide-react@^0.562.0",
+    "tailwind-merge": "https://esm.sh/tailwind-merge@^3.4.0",
+    "date-fns": "https://esm.sh/date-fns@^4.1.0",
+    "clsx": "https://esm.sh/clsx@^2.1.1",
+    "path": "https://esm.sh/path@^0.12.7",
+    "crypto": "https://esm.sh/crypto@^1.0.1",
+    "ts-morph": "https://esm.sh/ts-morph@^27.0.2",
+    "typescript": "https://esm.sh/typescript@^5.9.3",
+    "fs-extra": "https://esm.sh/fs-extra@^11.3.3",
+    "glob": "https://esm.sh/glob@^13.0.0"
+  }
+}
+</script>
+<link rel="stylesheet" href="/index.css">
+</head>
+  <body class="bg-primary text-text-primary">
+    <div id="root"></div>
+    <script type="module" src="/index.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,332 @@
+
+-- =====================================================================
+-- GitHub Project Catalog: Advanced Consolidated Schema (v8.3)
+-- Features: Core Catalog, Deep Context, Fork Stats, FTS, Auto-Sync, User Caching
+-- =====================================================================
+
+-- [1] CLEANUP & PREP
+-- Remove existing triggers to allow safe re-runs without conflicts
+DO $$ 
+DECLARE 
+    trg_name text; 
+BEGIN 
+    FOR trg_name IN 
+        SELECT trigger_name 
+        FROM information_schema.triggers 
+        WHERE event_object_table = 'projects' 
+        AND trigger_schema = 'public'
+    LOOP 
+        EXECUTE 'DROP TRIGGER IF EXISTS ' || quote_ident(trg_name) || ' ON public.projects'; 
+    END LOOP; 
+END $$;
+
+DROP FUNCTION IF EXISTS public.handle_project_audit() CASCADE;
+DROP FUNCTION IF EXISTS public.projects_update_fts() CASCADE;
+DROP FUNCTION IF EXISTS public.get_schema_details() CASCADE;
+DROP FUNCTION IF EXISTS public.match_code_chunks(vector, float, int, bigint[]) CASCADE;
+
+-- Cleanup legacy tables from older versions to prevent confusion
+DROP TABLE IF EXISTS public.code_symbols CASCADE;
+DROP TABLE IF EXISTS public.code_files CASCADE;
+DROP TABLE IF EXISTS public.project_snapshots CASCADE;
+DROP TABLE IF EXISTS public.audit_log CASCADE;
+DROP TABLE IF EXISTS public.settings CASCADE;
+
+-- Extensions for Vector Search & UUIDs
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- [2] CORE TABLES
+
+-- Projects Table: The central repository of information
+CREATE TABLE IF NOT EXISTS public.projects (
+    id BIGINT PRIMARY KEY, -- Matches GitHub Repository ID
+    name TEXT NOT NULL,
+    full_name VARCHAR(255) NOT NULL,
+    html_url TEXT,
+    owner JSONB,
+    description TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at TIMESTAMPTZ,
+    
+    -- GitHub Metadata
+    stargazers_count INT DEFAULT 0,
+    forks_count INT DEFAULT 0,
+    open_issues_count INT DEFAULT 0,
+    is_private BOOLEAN DEFAULT false,
+    is_fork BOOLEAN DEFAULT false,
+    license TEXT,
+    pushed_at TIMESTAMPTZ,
+    topics TEXT[],
+    default_branch VARCHAR(255),
+    primary_language VARCHAR(50),
+    size_kb INT,
+    
+    -- Fork Sync Data
+    fork_parent_full_name VARCHAR(255),
+    fork_parent_id BIGINT,
+    fork_parent_owner JSONB,
+    fork_last_checked TIMESTAMPTZ,
+    fork_commits_behind INT DEFAULT 0,
+    fork_commits_ahead INT DEFAULT 0,
+    fork_sync_status TEXT DEFAULT 'never_checked',
+    fork_diff_details JSONB,
+    
+    -- Fork Statistics (Monthly & Total)
+    fork_monthly_net_change INT DEFAULT 0,
+    fork_monthly_additions INT DEFAULT 0,
+    fork_monthly_deletions INT DEFAULT 0,
+    fork_monthly_commit_count INT DEFAULT 0,
+    fork_monthly_stats_updated_at TIMESTAMPTZ,
+    fork_upstream_additions INT DEFAULT 0,
+    fork_upstream_deletions INT DEFAULT 0,
+
+    -- Application Settings
+    sync_settings JSONB DEFAULT '{"autoSyncEnabled": true}'::jsonb,
+    
+    -- AI & Analysis Data
+    analysis_status TEXT DEFAULT 'not_analyzed',
+    gemini_summary TEXT,
+    ai_tags TEXT[],
+    tech_stack JSONB,
+    embedding_text TEXT,
+    
+    -- Code Statistics
+    file_count INT DEFAULT 0,
+    total_lines_of_code BIGINT DEFAULT 0,
+    recent_line_changes BIGINT DEFAULT 0,
+    package_file_count INT DEFAULT 0,
+    package_root_dirs TEXT[],
+    document_count INT DEFAULT 0,
+    document_files TEXT[],
+    
+    -- Structure & Codebase Intelligence
+    file_tree JSONB,
+    module_count INT DEFAULT 0,
+    module_files JSONB DEFAULT '[]'::jsonb, -- Stores array of ModuleInfo objects
+    entrypoints TEXT[], -- Array of file paths considered entry points
+    file_relationships JSONB DEFAULT '{}'::jsonb, -- Adjacency list of file dependencies
+    global_variables JSONB DEFAULT '{}'::jsonb, -- Registry of detected global variables/constants
+    
+    -- Integrity & Version Control
+    head_sha TEXT, -- The commit SHA this data represents
+    integrity_status TEXT DEFAULT 'ok', -- 'ok', 'stale', 'corrupt', 'pending_repair'
+    last_verified_at TIMESTAMPTZ,
+
+    -- Search Vector
+    fts tsvector
+);
+
+-- Automation / Repair Queue
+CREATE TABLE IF NOT EXISTS public.automation_queue (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    project_id BIGINT REFERENCES public.projects(id) ON DELETE CASCADE,
+    action_type TEXT NOT NULL, -- 'reindex', 'sync_fork', 'deep_analysis', 'verify_sha'
+    priority INT DEFAULT 0, -- Higher executes first
+    status TEXT DEFAULT 'pending', -- 'pending', 'processing', 'completed', 'failed'
+    retries INT DEFAULT 0,
+    error_log TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Lists / Categories
+CREATE TABLE IF NOT EXISTS public.project_lists (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  name VARCHAR(100) NOT NULL UNIQUE,
+  color VARCHAR(30),
+  is_hidden BOOLEAN DEFAULT false,
+  description TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Many-to-Many Membership
+CREATE TABLE IF NOT EXISTS public.project_list_memberships (
+  project_id BIGINT NOT NULL REFERENCES public.projects(id) ON DELETE CASCADE,
+  list_id UUID NOT NULL REFERENCES public.project_lists(id) ON DELETE CASCADE,
+  added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (project_id, list_id)
+);
+
+-- Saved GitHub Users
+CREATE TABLE IF NOT EXISTS public.saved_users (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    username TEXT NOT NULL,
+    avatar_url TEXT,
+    profile_url TEXT,
+    metadata JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    
+    -- Cache for offline viewing
+    cached_repos JSONB DEFAULT '[]'::jsonb,
+    cached_starred JSONB DEFAULT '[]'::jsonb,
+    last_synced_at TIMESTAMPTZ,
+    
+    UNIQUE(type, username)
+);
+
+-- AI Context / Knowledge Base
+CREATE TABLE IF NOT EXISTS public.contexts (
+    repo_full_name TEXT PRIMARY KEY,
+    categories TEXT,
+    colour TEXT,
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    file_count INT,
+    code_file_count INT,
+    doc_file_count INT,
+    lines_of_code BIGINT,
+    language TEXT,
+    description TEXT,
+    origin_url TEXT,
+    entrypoints TEXT,
+    origin_owner TEXT,
+    codebase_tree_structure TEXT,
+    used_variables TEXT,
+    symbol_tree_structures TEXT, -- JSON string of CodeSymbol[] (Use TEXT to avoid double-parsing in app)
+    code_file_contents TEXT,
+    function_flow_hierarchies TEXT
+);
+
+-- [3] SEMANTIC SEARCH & EMBEDDINGS (New Section)
+CREATE TABLE IF NOT EXISTS public.code_embeddings (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    project_id BIGINT REFERENCES public.projects(id) ON DELETE CASCADE,
+    file_path TEXT NOT NULL,
+    chunk_index INT NOT NULL,
+    content TEXT NOT NULL,
+    embedding vector(768), -- Gemini text-embedding-004 dimension
+    metadata JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS idx_projects_fts ON public.projects USING gin(fts);
+CREATE INDEX IF NOT EXISTS idx_projects_full_name_trgm ON public.projects USING gin (full_name gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_project_list_memberships_list ON public.project_list_memberships(list_id);
+CREATE INDEX IF NOT EXISTS idx_automation_queue_status ON public.automation_queue(status);
+
+-- Vector Indexes (HNSW for high performance similarity search)
+CREATE INDEX IF NOT EXISTS idx_code_embeddings_embedding ON public.code_embeddings USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS idx_code_embeddings_project_id ON public.code_embeddings(project_id);
+
+-- [4] SECURITY POLICIES (RLS)
+ALTER TABLE public.projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.project_lists ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.project_list_memberships ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.saved_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.contexts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.code_embeddings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.automation_queue ENABLE ROW LEVEL SECURITY;
+
+DO $$ 
+DECLARE 
+    t text; 
+BEGIN 
+    FOR t IN SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' LOOP 
+        EXECUTE format('DROP POLICY IF EXISTS "Allow all" ON public.%I', t);
+        EXECUTE format('CREATE POLICY "Allow all" ON public.%I FOR ALL USING (true)', t); 
+    END LOOP; 
+END $$;
+
+-- [5] FUNCTIONS & TRIGGERS
+
+-- Introspection Function for App Self-Validation
+CREATE OR REPLACE FUNCTION public.get_schema_details()
+RETURNS jsonb AS $$
+DECLARE _tables jsonb;
+BEGIN
+    SELECT jsonb_agg(jsonb_build_object('name', t.table_name, 'columns', (SELECT jsonb_agg(jsonb_build_object('name', c.column_name, 'type', c.data_type, 'is_nullable', c.is_nullable = 'YES')) FROM information_schema.columns c WHERE c.table_schema = 'public' AND c.table_name = t.table_name))) INTO _tables FROM information_schema.tables t WHERE t.table_schema = 'public' AND t.table_type = 'BASE TABLE';
+    RETURN jsonb_build_object('tables', COALESCE(_tables, '[]'::jsonb));
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Auto-update FTS column on Project change
+CREATE OR REPLACE FUNCTION public.projects_update_fts() RETURNS trigger AS $$
+BEGIN
+  NEW.fts :=
+    setweight(to_tsvector('english', COALESCE(NEW.name, '')), 'A') ||
+    setweight(to_tsvector('english', COALESCE(NEW.description, '')), 'B') ||
+    setweight(to_tsvector('english', COALESCE(NEW.embedding_text, '')), 'C') ||
+    setweight(to_tsvector('english', array_to_string(COALESCE(NEW.topics, ARRAY[]::text[]), ' ')), 'C');
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER projects_update_fts BEFORE INSERT OR UPDATE ON public.projects FOR EACH ROW EXECUTE FUNCTION public.projects_update_fts();
+
+-- Semantic Search RPC Function
+CREATE OR REPLACE FUNCTION match_code_chunks (
+  query_embedding vector(768),
+  match_threshold float,
+  match_count int,
+  filter_project_ids bigint[] DEFAULT NULL
+)
+RETURNS TABLE (
+  id bigint,
+  project_id bigint,
+  file_path text,
+  content text,
+  metadata jsonb,
+  similarity float
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RETURN QUERY
+  SELECT
+    ce.id,
+    ce.project_id,
+    ce.file_path,
+    ce.content,
+    ce.metadata,
+    1 - (ce.embedding <=> query_embedding) as similarity
+  FROM code_embeddings ce
+  WHERE 1 - (ce.embedding <=> query_embedding) > match_threshold
+  AND (filter_project_ids IS NULL OR ce.project_id = ANY(filter_project_ids))
+  ORDER BY ce.embedding <=> query_embedding
+  LIMIT match_count;
+END;
+$$;
+
+-- [6] DATA MIGRATION HELPERS
+-- Ensure all critical columns exist even if tables were created by older schema versions.
+-- This section makes the script safe to run on existing databases.
+
+-- Projects: Stats & Modules
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS module_count INT DEFAULT 0;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS module_files JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS recent_line_changes BIGINT DEFAULT 0;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS file_tree JSONB;
+
+-- Projects: Advanced Structure (Entrypoints, Relationships, Variables)
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS entrypoints TEXT[];
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS file_relationships JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS global_variables JSONB DEFAULT '{}'::jsonb;
+
+-- Projects: Integrity & Version Control
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS head_sha TEXT;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS integrity_status TEXT DEFAULT 'ok';
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS last_verified_at TIMESTAMPTZ;
+
+-- Projects: Fork Deep Stats
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS fork_diff_details JSONB;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS fork_monthly_net_change INT DEFAULT 0;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS fork_monthly_additions INT DEFAULT 0;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS fork_monthly_deletions INT DEFAULT 0;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS fork_monthly_commit_count INT DEFAULT 0;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS fork_monthly_stats_updated_at TIMESTAMPTZ;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS fork_upstream_additions INT DEFAULT 0;
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS fork_upstream_deletions INT DEFAULT 0;
+
+-- Saved Users: Caching
+ALTER TABLE public.saved_users ADD COLUMN IF NOT EXISTS cached_repos JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.saved_users ADD COLUMN IF NOT EXISTS cached_starred JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.saved_users ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;
+
+-- Notify PostgREST to reload schema
+NOTIFY pgrst, 'reload schema';
